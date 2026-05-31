@@ -44,9 +44,10 @@ type Raft struct {
 	log         []LogEntry
 
 	// volatile states
-	commitIndex int
-	lastApplied int
-	state       ServerState
+	commitIndex       int
+	lastApplied       int
+	state             ServerState
+	lastAppendEntryNs int
 
 	// leader's volatile states
 	nextIndex  []int
@@ -64,7 +65,7 @@ func (rf *Raft) GetState() (int, bool) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 	// Your code here (3A).
-	isLeader := rf.votedFor == rf.me
+	isLeader := rf.state == Leader
 
 	return rf.currentTerm, isLeader
 }
@@ -177,6 +178,9 @@ type AppendEntriesReply struct {
 }
 
 func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	rf.lastAppendEntryNs = time.Now().Nanosecond()
 	reply.Term = rf.currentTerm
 	if args.Term < rf.currentTerm ||
 		args.Entries[args.PrevLogIndex].term == args.PrevLogTerm {
@@ -262,59 +266,60 @@ func (rf *Raft) ticker() {
 
 		if oldLen < newLen {
 			oldLen = newLen
-		}
-
-		rf.currentTerm += 1
-		rf.votedFor = rf.me
-		electionTerm := rf.currentTerm
-		lastIndex := 0
-		lastTerm := 0
-
-		if newLen > 0 {
-			lastIndex = newLen - 1
-			lastTerm = rf.log[lastIndex].term
-		}
-
-		type voteResult struct {
-			ok    bool
-			reply RequestVoteReply
-		}
-		peers := rf.peers
-		replies := make(chan voteResult, len(peers)-1)
-
-		rf.mu.Unlock()
-		for i := range peers {
-			if i == rf.me {
-				continue
-			}
-
-			go func(server int) {
-				var reply RequestVoteReply
-				ok := rf.sendRequestVote(server, &RequestVoteArgs{
-					Term:         electionTerm,
-					CandidateId:  rf.me,
-					LastLogindex: lastIndex,
-					LastLogTerm:  lastTerm,
-				}, &reply)
-				replies <- voteResult{ok: ok, reply: reply}
-			}(i)
-		}
-
-		votes := 1
-		for i := 0; i < len(rf.peers)-1; i++ {
-			result := <-replies
-			if result.ok && result.reply.VoteGranted {
-				votes++
-			}
-		}
-
-		wonElection := votes >= len(peers)/2+1
-
-		if wonElection {
-			go rf.leaderHeartbeats()
 		} else {
+			rf.currentTerm += 1
+			rf.votedFor = rf.me
+			electionTerm := rf.currentTerm
+			lastIndex := 0
+			lastTerm := 0
+
+			if newLen > 0 {
+				lastIndex = newLen - 1
+				lastTerm = rf.log[lastIndex].term
+			}
+
+			type voteResult struct {
+				ok    bool
+				reply RequestVoteReply
+			}
+			peers := rf.peers
+			replies := make(chan voteResult, len(peers)-1)
+
+			rf.mu.Unlock()
+			for i := range peers {
+				if i == rf.me {
+					continue
+				}
+
+				go func(server int) {
+					var reply RequestVoteReply
+					ok := rf.sendRequestVote(server, &RequestVoteArgs{
+						Term:         electionTerm,
+						CandidateId:  rf.me,
+						LastLogindex: lastIndex,
+						LastLogTerm:  lastTerm,
+					}, &reply)
+					replies <- voteResult{ok: ok, reply: reply}
+				}(i)
+			}
+
+			votes := 1
+			for i := 0; i < len(rf.peers)-1; i++ {
+				result := <-replies
+				if result.ok && result.reply.VoteGranted {
+					votes++
+				}
+			}
+
+			wonElection := votes >= len(peers)/2+1
 			rf.mu.Lock()
-			rf.votedFor = -1 // set the votedFor back to null if lost the election
+			if wonElection {
+				rf.state = Leader
+				go rf.leaderHeartbeats()
+			} else {
+				rf.state = Follower
+				rf.votedFor = -1 // set the votedFor back to null if lost the election
+			}
 			rf.mu.Unlock()
 		}
 
