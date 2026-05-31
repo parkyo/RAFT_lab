@@ -19,6 +19,14 @@ import (
 	tester "6.5840/tester1"
 )
 
+type ServerState int
+
+const (
+	Follower ServerState = iota
+	Candidate
+	Leader
+)
+
 // A Go object implementing a single Raft peer.
 type Raft struct {
 	mu        sync.Mutex          // Lock to protect shared access to this peer's state
@@ -38,6 +46,7 @@ type Raft struct {
 	// volatile states
 	commitIndex int
 	lastApplied int
+	state       ServerState
 
 	// leader's volatile states
 	nextIndex  []int
@@ -265,16 +274,16 @@ func (rf *Raft) ticker() {
 			lastIndex = newLen - 1
 			lastTerm = rf.log[lastIndex].term
 		}
-		rf.mu.Unlock()
 
 		type voteResult struct {
 			ok    bool
 			reply RequestVoteReply
 		}
+		peers := rf.peers
+		replies := make(chan voteResult, len(peers)-1)
 
-		replies := make(chan voteResult, len(rf.peers)-1)
-
-		for i := range rf.peers {
+		rf.mu.Unlock()
+		for i := range peers {
 			if i == rf.me {
 				continue
 			}
@@ -299,11 +308,16 @@ func (rf *Raft) ticker() {
 			}
 		}
 
-		wonElection := votes >= len(rf.peers)/2+1
+		wonElection := votes >= len(peers)/2+1
 
-		if !wonElection {
+		if wonElection {
+			go rf.leaderHeartbeats()
+		} else {
+			rf.mu.Lock()
 			rf.votedFor = -1 // set the votedFor back to null if lost the election
+			rf.mu.Unlock()
 		}
+
 		// pause for a random amount of time between 50 and 350
 		// milliseconds.
 		ms := 50 + (rand.Int63() % 300)
@@ -313,7 +327,8 @@ func (rf *Raft) ticker() {
 
 func (rf *Raft) leaderHeartbeats() {
 	for true {
-		for i := range rf.peers {
+		peers := rf.peers
+		for i := range peers {
 			rf.mu.Lock()
 			prevLogIndex := rf.nextIndex[i] - 1
 			args := AppendEntriesArgs{
@@ -327,11 +342,17 @@ func (rf *Raft) leaderHeartbeats() {
 			rf.mu.Unlock()
 
 			reply := AppendEntriesReply{}
-			rf.sendAppendEntries(i, &args, &reply)
+			go rf.sendAppendEntries(i, &args, &reply)
 
-			if reply.Success {
+			rf.mu.Lock()
+			if reply.Term > rf.currentTerm {
+				rf.currentTerm = reply.Term
+				rf.state = Follower
+
+			} else if reply.Success {
 				rf.nextIndex[i] += 1
 			}
+			rf.mu.Unlock()
 		}
 
 		time.Sleep(time.Duration(50) * time.Millisecond)
@@ -355,6 +376,7 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.persister = persister
 	rf.me = me
 	rf.votedFor = -1
+	rf.state = Follower
 
 	// Your initialization code here (3A, 3B, 3C).
 
