@@ -44,10 +44,12 @@ type Raft struct {
 	log         []LogEntry
 
 	// volatile states
-	commitIndex       int
-	lastApplied       int
-	state             ServerState
-	lastAppendEntryNs int
+	commitIndex int
+	lastApplied int
+	state       ServerState
+
+	appendEntriesCh chan struct{}
+	requestVotesCh  chan struct{}
 
 	// leader's volatile states
 	nextIndex  []int
@@ -55,8 +57,8 @@ type Raft struct {
 }
 
 type LogEntry struct {
-	command any
-	term    int
+	Command any
+	Term    int
 }
 
 // return currentTerm and whether this server
@@ -148,19 +150,36 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 
-	reply.Term = rf.currentTerm
-
+	logLen := len(rf.log)
 	if args.Term < rf.currentTerm {
 		reply.VoteGranted = false
+		return
 
-	} else if (rf.votedFor == -1 || rf.votedFor == args.CandidateId) &&
-		args.Term == args.LastLogTerm {
+	}
+
+	if args.Term > rf.currentTerm {
+		rf.currentTerm = args.Term
+		reply.Term = rf.currentTerm
+		rf.votedFor = -1
+
+		rf.state = Follower
+
+	}
+
+	if (rf.votedFor == -1 || rf.votedFor == args.CandidateId) &&
+		(logLen == 0 || rf.log[logLen-1].Term == args.LastLogTerm) {
 		rf.votedFor = args.CandidateId
+
+		select {
+		case rf.requestVotesCh <- struct{}{}:
+		default:
+		}
 		reply.VoteGranted = true
 
 	} else {
 		reply.VoteGranted = false
 	}
+
 }
 
 type AppendEntriesArgs struct {
@@ -180,17 +199,22 @@ type AppendEntriesReply struct {
 func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
-	rf.lastAppendEntryNs = time.Now().Nanosecond()
-	reply.Term = rf.currentTerm
-	if args.Term < rf.currentTerm ||
-		args.Entries[args.PrevLogIndex].term == args.PrevLogTerm {
-		reply.Success = false
-	}
-	reply.Success = true
 
-	// for entry in args.Entries {
-	// 	rf.log[entry.]
-	// }
+	if args.Term < rf.currentTerm ||
+		(len(args.Entries) > 0 && args.PrevLogIndex >= 0 &&
+			args.Entries[args.PrevLogIndex].Term == args.PrevLogTerm) {
+		reply.Success = false
+	} else {
+		rf.state = Follower
+		reply.Success = true
+		rf.currentTerm = args.Term
+		// multiple AE's may arrive and block the send. No need to send duplicate
+		select {
+		case rf.appendEntriesCh <- struct{}{}:
+		default:
+		}
+	}
+	reply.Term = rf.currentTerm
 
 }
 
@@ -228,7 +252,6 @@ func (rf *Raft) sendAppendEntries(server int, args *AppendEntriesArgs, reply *Ap
 // that the caller passes the address of the reply struct with &, not
 // the struct itself.
 func (rf *Raft) sendRequestVote(server int, args *RequestVoteArgs, reply *RequestVoteReply) bool {
-
 	ok := rf.peers[server].Call("Raft.RequestVote", args, reply)
 
 	return ok
@@ -256,36 +279,40 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 }
 
 func (rf *Raft) ticker() {
-	oldLen := 0
 	for true {
 		// Your code here (3A)
 		// Check if a leader election should be started.
-		rf.mu.Lock()
 
-		newLen := len(rf.log)
+		// pause for a random amount of time between 50 and 350
+		// milliseconds.
+		ms := 50 + (rand.Int63() % 300)
+		time.Sleep(time.Duration(ms) * time.Millisecond)
 
-		if oldLen < newLen {
-			oldLen = newLen
-		} else {
+		select {
+		case <-rf.appendEntriesCh:
+		case <-rf.requestVotesCh:
+		default:
+			rf.mu.Lock()
 			rf.currentTerm += 1
 			rf.votedFor = rf.me
+			rf.state = Candidate
 			electionTerm := rf.currentTerm
-			lastIndex := 0
-			lastTerm := 0
 
-			if newLen > 0 {
-				lastIndex = newLen - 1
-				lastTerm = rf.log[lastIndex].term
+			lastIndex := max(len(rf.log)-1, 0)
+			lastTerm := 0
+			if lastIndex > 0 {
+				lastTerm = rf.log[lastIndex].Term
 			}
 
+			peers := rf.peers
 			type voteResult struct {
 				ok    bool
 				reply RequestVoteReply
 			}
-			peers := rf.peers
 			replies := make(chan voteResult, len(peers)-1)
 
 			rf.mu.Unlock()
+			votes := 1
 			for i := range peers {
 				if i == rf.me {
 					continue
@@ -301,62 +328,108 @@ func (rf *Raft) ticker() {
 					}, &reply)
 					replies <- voteResult{ok: ok, reply: reply}
 				}(i)
+
 			}
 
-			votes := 1
-			for i := 0; i < len(rf.peers)-1; i++ {
+			for i := 0; i < len(peers)-1; i++ {
 				result := <-replies
 				if result.ok && result.reply.VoteGranted {
 					votes++
 				}
+				if votes >= len(peers)/2+1 {
+					break
+				}
 			}
 
-			wonElection := votes >= len(peers)/2+1
 			rf.mu.Lock()
-			if wonElection {
+			if votes >= len(peers)/2+1 &&
+				rf.currentTerm == electionTerm &&
+				rf.state == Candidate {
 				rf.state = Leader
-				go rf.leaderHeartbeats()
-			} else {
+				for range rf.peers {
+					rf.nextIndex = append(rf.nextIndex, len(rf.log))
+				}
+				rf.mu.Unlock()
+				go rf.heartBeats()
+				continue
+			}
+
+			if rf.currentTerm == electionTerm && rf.state == Candidate {
 				rf.state = Follower
 				rf.votedFor = -1 // set the votedFor back to null if lost the election
 			}
 			rf.mu.Unlock()
 		}
 
-		// pause for a random amount of time between 50 and 350
-		// milliseconds.
-		ms := 50 + (rand.Int63() % 300)
-		time.Sleep(time.Duration(ms) * time.Millisecond)
 	}
 }
 
-func (rf *Raft) leaderHeartbeats() {
+func (rf *Raft) heartBeats() {
 	for true {
+		rf.mu.Lock()
+		if rf.state != Leader {
+			rf.mu.Unlock()
+			return
+		}
+
 		peers := rf.peers
+
+		rf.mu.Unlock()
+
+		type appendEntriesResult struct {
+			server int
+			ok     bool
+			reply  AppendEntriesReply
+		}
+		replies := make(chan appendEntriesResult, len(peers)-1)
+
 		for i := range peers {
 			rf.mu.Lock()
+
+			if i == rf.me {
+				rf.mu.Unlock()
+				continue
+			}
 			prevLogIndex := rf.nextIndex[i] - 1
+			prevLogTerm := 0
+			if prevLogIndex >= 0 {
+				prevLogTerm = rf.log[prevLogIndex].Term
+			}
+
 			args := AppendEntriesArgs{
 				Term:         rf.currentTerm,
 				LeaderId:     rf.me,
 				PrevLogIndex: prevLogIndex,
-				PrevLogTerm:  rf.log[prevLogIndex].term, // follower verifies if it matches to the follower's
+				PrevLogTerm:  prevLogTerm, // follower verifies if it matches to the follower's
 				Entries:      []LogEntry{},
 				LeaderCommit: rf.commitIndex,
 			}
 			rf.mu.Unlock()
 
-			reply := AppendEntriesReply{}
-			go rf.sendAppendEntries(i, &args, &reply)
+			go func(server int, args AppendEntriesArgs) {
+				var reply AppendEntriesReply
+				ok := rf.sendAppendEntries(server, &args, &reply)
+				replies <- appendEntriesResult{
+					server: server,
+					ok:     ok,
+					reply:  reply,
+				}
+			}(i, args)
+		}
 
+		for i := 0; i < len(peers)-1; i++ {
+			result := <-replies
 			rf.mu.Lock()
-			if reply.Term > rf.currentTerm {
-				rf.currentTerm = reply.Term
+			if result.ok && result.reply.Term > rf.currentTerm {
+				rf.currentTerm = result.reply.Term
 				rf.state = Follower
+				rf.mu.Unlock()
+				return
 
-			} else if reply.Success {
-				rf.nextIndex[i] += 1
 			}
+			// else if result.ok && result.reply.Success {
+			// 	rf.nextIndex[result.server] += 1
+			// }
 			rf.mu.Unlock()
 		}
 
@@ -384,6 +457,8 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.state = Follower
 
 	// Your initialization code here (3A, 3B, 3C).
+	rf.appendEntriesCh = make(chan struct{}, 1)
+	rf.requestVotesCh = make(chan struct{}, 1)
 
 	// initialize from state persisted before a crash
 	rf.readPersist(persister.ReadRaftState())
