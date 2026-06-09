@@ -9,6 +9,8 @@ package raft
 
 import (
 	//	"bytes"
+
+	"fmt"
 	"math/rand"
 	"sync"
 	"time"
@@ -48,8 +50,11 @@ type Raft struct {
 	lastApplied int
 	state       ServerState
 
-	appendEntriesCh chan struct{}
-	requestVotesCh  chan struct{}
+	applyCh        chan raftapi.ApplyMsg
+	heartbeatsRcv  chan struct{}
+	requestVotesCh chan struct{}
+
+	lastHeartbeat time.Time
 
 	// leader's volatile states
 	nextIndex  []int
@@ -153,6 +158,7 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	logLen := len(rf.log)
 	if args.Term < rf.currentTerm {
 		reply.VoteGranted = false
+		reply.Term = rf.currentTerm
 		return
 
 	}
@@ -165,9 +171,10 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 		rf.state = Follower
 
 	}
-
+	lastLogTerm := rf.log[logLen-1].Term
 	if (rf.votedFor == -1 || rf.votedFor == args.CandidateId) &&
-		(logLen == 0 || rf.log[logLen-1].Term == args.LastLogTerm) {
+		(lastLogTerm < args.LastLogTerm ||
+			(lastLogTerm == args.LastLogTerm && args.LastLogindex >= logLen-1)) {
 		rf.votedFor = args.CandidateId
 
 		select {
@@ -196,23 +203,63 @@ type AppendEntriesReply struct {
 	Success bool
 }
 
+type appendEntriesResult struct {
+	server int
+	ok     bool
+	reply  AppendEntriesReply
+	args   AppendEntriesArgs
+}
+
 func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 
+	isHeartbeat := len(args.Entries) == 0
 	if args.Term < rf.currentTerm ||
-		(len(args.Entries) > 0 && args.PrevLogIndex >= 0 &&
-			args.Entries[args.PrevLogIndex].Term == args.PrevLogTerm) {
+		args.PrevLogIndex >= len(rf.log) ||
+		rf.log[args.PrevLogIndex].Term != args.PrevLogTerm {
+
+		// if args.PrevLogIndex >= len(rf.log) {
+		// }
 		reply.Success = false
+
 	} else {
+		rf.lastHeartbeat = time.Now()
 		rf.state = Follower
 		reply.Success = true
 		rf.currentTerm = args.Term
-		// multiple AE's may arrive and block the send. No need to send duplicate
-		select {
-		case rf.appendEntriesCh <- struct{}{}:
-		default:
+		if !isHeartbeat {
+			for i := range args.Entries {
+				entry := args.Entries[i]           // next entry to append
+				index := args.PrevLogIndex + 1 + i // next index to append
+
+				if index < len(rf.log) { // if log is ahead of the entries
+					if rf.log[index].Term != entry.Term { // if term doesn't match, rewrite
+						rf.log = rf.log[:index]
+						rf.log = append(rf.log, args.Entries[i:]...)
+						break
+					}
+
+					// terms match so no rewrite
+				} else {
+					rf.log = append(rf.log, args.Entries[i:]...)
+					break
+				}
+			}
 		}
+		if rf.commitIndex < args.LeaderCommit {
+			rf.commitIndex = min(len(rf.log)-1, args.LeaderCommit)
+		}
+		for rf.lastApplied < rf.commitIndex {
+			rf.lastApplied++
+			// fmt.Printf("APPLY-FLOW server=%d index=%d command=%v term=%d commitIndex=%d\n",
+			// 	rf.me, rf.lastApplied, rf.log[rf.lastApplied].Command, rf.log[rf.lastApplied].Term, rf.commitIndex)
+			rf.applyCh <- raftapi.ApplyMsg{
+				CommandValid: true,
+				Command:      rf.log[rf.lastApplied].Command,
+				CommandIndex: rf.lastApplied}
+		}
+
 	}
 	reply.Term = rf.currentTerm
 
@@ -272,10 +319,154 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	index := -1
 	term := -1
 	isLeader := true
-
 	// Your code here (3B).
+	rf.mu.Lock()
+
+	// The new entry would be appended at the current end of the log.
+	nextIdx := len(rf.log)
+	index = nextIdx
+
+	term = rf.currentTerm
+
+	// Only the current leader may start agreement for a client command.
+	if rf.state != Leader {
+		rf.mu.Unlock()
+		isLeader = false
+	} else {
+		// Append locally first; the leader counts itself for replication.
+		rf.log = append(rf.log, LogEntry{Command: command, Term: rf.currentTerm})
+
+		// The leader has the new entry locally before sending it to followers.
+		rf.matchIndex[rf.me] = index
+		rf.nextIndex[rf.me] = len(rf.log)
+
+		rf.mu.Unlock()
+		go rf.replicate(index, term)
+	}
+	fmt.Printf("START server: %d, index : %d, term: %d, isLeader: %t \n", rf.me, index, term, isLeader)
 
 	return index, term, isLeader
+}
+
+func (rf *Raft) replicate(index int, term int) {
+	replies := make(chan appendEntriesResult, len(rf.peers)-1)
+
+	for i := range rf.peers {
+		if i == rf.me {
+			continue
+		}
+		go func(server int) {
+			// Keep retrying this follower until it accepts, the RPC fails,
+			// or this server discovers it is no longer the same-term leader.
+			for {
+				rf.mu.Lock()
+				if rf.state != Leader {
+					rf.mu.Unlock()
+					replies <- appendEntriesResult{server: server}
+					return
+				}
+
+				// nextIndex is the first leader log index this follower may be missing.
+				nextIndex := rf.nextIndex[server]
+				if nextIndex < 1 {
+					nextIndex = 1
+					rf.nextIndex[server] = nextIndex
+				}
+
+				// The follower will accept entries only if its log contains
+				// prevLogIndex with prevLogTerm.
+				prevLogIndex := nextIndex - 1
+				prevLogTerm := 0
+				if prevLogIndex >= 0 {
+					prevLogTerm = rf.log[prevLogIndex].Term
+				}
+
+				// Send the follower every entry from nextIndex onward.
+				args := AppendEntriesArgs{
+					Term:         rf.currentTerm,
+					LeaderId:     rf.me,
+					PrevLogIndex: prevLogIndex,
+					PrevLogTerm:  prevLogTerm,
+					Entries:      append([]LogEntry(nil), rf.log[nextIndex:]...),
+					LeaderCommit: rf.commitIndex,
+				}
+				rf.mu.Unlock()
+
+				var reply AppendEntriesReply
+				ok := rf.sendAppendEntries(server, &args, &reply)
+
+				rf.mu.Lock()
+				// A higher reply term means another leader/term exists.
+				if ok && reply.Term > rf.currentTerm {
+					rf.currentTerm = reply.Term
+					rf.state = Follower
+				}
+
+				// Stop this follower attempt if the RPC failed or leadership changed.
+				if !ok || rf.state != Leader || rf.currentTerm != term {
+					rf.mu.Unlock()
+					replies <- appendEntriesResult{server: server, ok: ok, reply: reply, args: args}
+					return
+				}
+
+				// Successful AppendEntries means the follower has all entries through matchIndex.
+				if reply.Success {
+					matchIndex := args.PrevLogIndex + len(args.Entries)
+					rf.matchIndex[server] = matchIndex
+					rf.nextIndex[server] = matchIndex + 1
+					rf.mu.Unlock()
+					replies <- appendEntriesResult{server: server, ok: ok, reply: reply, args: args}
+					return
+				}
+
+				// Rejection usually means the follower's log is behind or conflicts;
+				// back up one index and retry with an earlier prefix.
+
+				if rf.nextIndex[server] > 1 {
+					rf.nextIndex[server]--
+				}
+				rf.mu.Unlock()
+			}
+		}(i)
+	}
+
+	// Count the leader plus followers whose matchIndex reached this entry.
+	// Once a majority has this log index, the entry is safe to mark committed.
+	replicated := 1
+	for i := 0; i < len(rf.peers)-1; i++ {
+		result := <-replies
+		rf.mu.Lock()
+		// Count only followers confirmed to have replicated this entry's index.
+		if result.ok && result.reply.Success && rf.matchIndex[result.server] >= index {
+			replicated++
+			rf.nextIndex[i] = result.args.PrevLogIndex + len(result.args.Entries) + 1
+			rf.matchIndex[i] = result.args.PrevLogIndex + len(result.args.Entries)
+		}
+		rf.mu.Unlock()
+		if replicated >= len(rf.peers)/2+1 {
+			rf.mu.Lock()
+			// A majority replicated the entry, but we still re-check leadership
+			// before committing. If this server learned about a newer term while
+			// waiting for replies, it must not commit as the old leader.
+			if rf.currentTerm == term && rf.commitIndex < index {
+				if rf.log[index].Term == rf.currentTerm {
+					rf.commitIndex = index
+				}
+				for rf.lastApplied < rf.commitIndex {
+					rf.lastApplied++
+					// fmt.Printf("APPLY-FLOW server=%d index=%d command=%v term=%d commitIndex=%d\n",
+					// 	rf.me, rf.lastApplied, rf.log[rf.lastApplied].Command, rf.log[rf.lastApplied].Term, rf.commitIndex)
+					rf.applyCh <- raftapi.ApplyMsg{
+						CommandValid: true,
+						Command:      rf.log[rf.lastApplied].Command,
+						CommandIndex: rf.lastApplied}
+				}
+
+			}
+			rf.mu.Unlock()
+			break
+		}
+	}
 }
 
 func (rf *Raft) ticker() {
@@ -287,12 +478,23 @@ func (rf *Raft) ticker() {
 		// milliseconds.
 		ms := 50 + (rand.Int63() % 300)
 		time.Sleep(time.Duration(ms) * time.Millisecond)
+		electionTimeout := time.Duration(ms) * time.Millisecond
+		rf.mu.Lock()
+		if rf.state == Leader {
+			rf.mu.Unlock()
+			continue
+		}
+		rf.mu.Unlock()
 
 		select {
-		case <-rf.appendEntriesCh:
 		case <-rf.requestVotesCh:
 		default:
 			rf.mu.Lock()
+			if time.Since(rf.lastHeartbeat) < electionTimeout {
+				rf.mu.Unlock()
+				continue
+			}
+
 			rf.currentTerm += 1
 			rf.votedFor = rf.me
 			rf.state = Candidate
@@ -313,6 +515,7 @@ func (rf *Raft) ticker() {
 
 			rf.mu.Unlock()
 			votes := 1
+			wonElection := false
 			for i := range peers {
 				if i == rf.me {
 					continue
@@ -336,18 +539,29 @@ func (rf *Raft) ticker() {
 				if result.ok && result.reply.VoteGranted {
 					votes++
 				}
+				if result.ok && result.reply.Term > electionTerm {
+					wonElection = false
+					rf.mu.Lock()
+					rf.currentTerm = result.reply.Term
+					rf.mu.Unlock()
+					break
+				}
 				if votes >= len(peers)/2+1 {
+					wonElection = true
 					break
 				}
 			}
 
 			rf.mu.Lock()
-			if votes >= len(peers)/2+1 &&
+			if wonElection &&
 				rf.currentTerm == electionTerm &&
 				rf.state == Candidate {
 				rf.state = Leader
-				for range rf.peers {
-					rf.nextIndex = append(rf.nextIndex, len(rf.log))
+				rf.nextIndex = make([]int, len(rf.peers))
+				rf.matchIndex = make([]int, len(rf.peers))
+				for i := range rf.peers {
+					rf.nextIndex[i] = len(rf.log)
+					rf.matchIndex[i] = 0
 				}
 				rf.mu.Unlock()
 				go rf.heartBeats()
@@ -376,32 +590,30 @@ func (rf *Raft) heartBeats() {
 
 		rf.mu.Unlock()
 
-		type appendEntriesResult struct {
-			server int
-			ok     bool
-			reply  AppendEntriesReply
-		}
 		replies := make(chan appendEntriesResult, len(peers)-1)
 
 		for i := range peers {
-			rf.mu.Lock()
-
 			if i == rf.me {
-				rf.mu.Unlock()
 				continue
 			}
-			prevLogIndex := rf.nextIndex[i] - 1
+
+			rf.mu.Lock()
+			nextIndex := rf.nextIndex[i]
+			if nextIndex < 1 {
+				nextIndex = 1
+				rf.nextIndex[i] = nextIndex
+			}
+			prevLogIndex := nextIndex - 1
 			prevLogTerm := 0
 			if prevLogIndex >= 0 {
 				prevLogTerm = rf.log[prevLogIndex].Term
 			}
-
 			args := AppendEntriesArgs{
 				Term:         rf.currentTerm,
 				LeaderId:     rf.me,
 				PrevLogIndex: prevLogIndex,
-				PrevLogTerm:  prevLogTerm, // follower verifies if it matches to the follower's
-				Entries:      []LogEntry{},
+				PrevLogTerm:  prevLogTerm,
+				Entries:      append([]LogEntry(nil), rf.log[nextIndex:]...),
 				LeaderCommit: rf.commitIndex,
 			}
 			rf.mu.Unlock()
@@ -413,6 +625,7 @@ func (rf *Raft) heartBeats() {
 					server: server,
 					ok:     ok,
 					reply:  reply,
+					args:   args,
 				}
 			}(i, args)
 		}
@@ -427,9 +640,12 @@ func (rf *Raft) heartBeats() {
 				return
 
 			}
-			// else if result.ok && result.reply.Success {
-			// 	rf.nextIndex[result.server] += 1
-			// }
+			if result.ok && result.reply.Success {
+				rf.nextIndex[result.server] = result.args.PrevLogIndex + 1
+				rf.matchIndex[result.server] = result.args.PrevLogIndex
+			} else if result.ok && rf.nextIndex[result.server] > 1 {
+				rf.nextIndex[result.server]--
+			}
 			rf.mu.Unlock()
 		}
 
@@ -455,9 +671,14 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.me = me
 	rf.votedFor = -1
 	rf.state = Follower
+	rf.lastHeartbeat = time.Now()
+
+	rf.log = append(rf.log, LogEntry{Command: nil, Term: 0})
 
 	// Your initialization code here (3A, 3B, 3C).
-	rf.appendEntriesCh = make(chan struct{}, 1)
+
+	rf.applyCh = applyCh
+	rf.heartbeatsRcv = make(chan struct{}, 1)
 	rf.requestVotesCh = make(chan struct{}, 1)
 
 	// initialize from state persisted before a crash

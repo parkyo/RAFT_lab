@@ -324,8 +324,12 @@ func (ts *Test) one(cmd any, expectedServers int, retry bool) int {
 			// somebody claimed to be the leader and to have
 			// submitted our command; wait a while for agreement.
 			t1 := time.Now()
+			lastNd := 0
+			var lastCmd any
 			for time.Since(t1).Seconds() < 2 {
 				nd, cmd1 := ts.nCommitted(index)
+				lastNd = nd
+				lastCmd = cmd1
 				if nd > 0 && nd >= expectedServers {
 					// committed
 					if cmd1 == cmd {
@@ -339,6 +343,18 @@ func (ts *Test) one(cmd any, expectedServers int, retry bool) int {
 				time.Sleep(20 * time.Millisecond)
 			}
 			if retry == false {
+				reason := ""
+				if lastNd == 0 {
+					reason = "no server applied any command at the index returned by Start"
+				} else if lastNd < expectedServers {
+					reason = fmt.Sprintf("only %d server(s) applied the index, but the test expected %d", lastNd, expectedServers)
+				} else if lastCmd != cmd {
+					reason = fmt.Sprintf("%d server(s) applied index %d, but the value was %v instead of %v", lastNd, index, lastCmd, cmd)
+				} else {
+					reason = "the command appeared committed but was not observed before the wait loop ended"
+				}
+				log.Printf("TEST-AGREE one(%v) failed after Start returned index=%d: %s; lastObservedCommittedServers=%d, lastObservedCommand=%v",
+					cmd, index, reason, lastNd, lastCmd)
 				desp := fmt.Sprintf("agreement of %.8s failed", textcmd)
 				tester.AnnotateCheckerFailure(desp, "failed after submitting command")
 				ts.Fatalf("one(%v) failed to reach agreement", cmd)
@@ -348,6 +364,8 @@ func (ts *Test) one(cmd any, expectedServers int, retry bool) int {
 		}
 	}
 	if ts.checkFinished() == false {
+		log.Printf("TEST-AGREE one(%v) failed after 10-second timeout: no connected server successfully accepted Start for long enough to reach the 2-second agreement wait; expectedServers=%d, retry=%v",
+			cmd, expectedServers, retry)
 		desp := fmt.Sprintf("agreement of %.8s failed", textcmd)
 		tester.AnnotateCheckerFailure(desp, "failed after 10-second timeout")
 		ts.Fatalf("one(%v) failed to reach agreement", cmd)
